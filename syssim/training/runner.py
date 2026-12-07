@@ -24,7 +24,10 @@ def _simulate_on_hardware(trace, hardware):
         SimulationReport, aggregate_by_op_type, compute_efficiency, compute_model_flops_budget,
         build_bottlenecks,
     )
-    from .memory import grad_bytes_per_rank, param_bytes_per_rank, sharded_param_bytes_per_rank
+    from .memory import (
+        grad_bytes_per_rank, param_bytes_per_rank, per_pp_stage_param_bytes,
+        sharded_param_bytes_per_rank,
+    )
     from .collectives import (
         inject_dp_gradient_allreduce, inject_optimizer_step,
         last_backward_op_per_pp_stage,
@@ -107,21 +110,29 @@ def _simulate_on_hardware(trace, hardware):
                 last_op_name=next(reversed(graph.operators)),
             )
     else:
-        # PP > 1: inject DP allreduce + optimizer per PP stage
+        # PP > 1: inject DP allreduce + optimizer per PP stage. Each stage syncs and updates
+        # only the parameters it holds (its layers, plus the embedding on the first stage and
+        # the final norm + lm_head on the last), not the whole model.
+        stage_bytes = per_pp_stage_param_bytes(model_for_mem, trace.parallelism, trace.training)
         last_per_stage = last_backward_op_per_pp_stage(graph)
         for pp_rank, last_name in last_per_stage.items():
+            stage_pb, stage_spb = stage_bytes[pp_rank]
             inject_dp_gradient_allreduce(
-                graph, total_grad_bytes=grad_bytes, dp_ranks=dp_ranks,
+                graph, total_grad_bytes=stage_pb, dp_ranks=dp_ranks,
                 last_backward_op_name=last_name,
                 estimated_time_ms=_estimate_dp_comm_ms(
-                    grad_bytes=grad_bytes, sharded_param_bytes=spb, dp_ranks=dp_ranks,
+                    grad_bytes=stage_pb, sharded_param_bytes=stage_spb, dp_ranks=dp_ranks,
                     topology=topology, distributed_optimizer=use_dist_opt),
             )
         for pp_rank in range(pp):
             anchor = last_per_stage.get(pp_rank)
             if anchor is not None:
+                stage_pb = stage_bytes[pp_rank][0]
+                stage_adam_bytes = 12 * stage_pb + stage_pb + stage_pb
+                if use_dist_opt:
+                    stage_adam_bytes //= dp
                 inject_optimizer_step(
-                    graph, bytes_moved=adam_bytes,
+                    graph, bytes_moved=stage_adam_bytes,
                     peak_memory_bandwidth_GBps=hardware.peak_memory_bandwidth_GBps,
                     last_op_name=anchor,
                 )

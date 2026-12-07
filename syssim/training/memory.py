@@ -225,6 +225,37 @@ def _layers_per_stage(num_layers: int, pp_size: int) -> list[int]:
     return [base + (1 if i < rem else 0) for i in range(pp_size)]
 
 
+def per_pp_stage_param_bytes(
+    m: ModelConfig, p: ParallelismConfig, tr: TrainingConfig,
+) -> list[tuple[int, int]]:
+    """Per-PP-stage ``(param_bytes, sharded_param_bytes)`` on one rank, one entry per stage.
+
+    The stage-local counterparts of :func:`param_bytes_per_rank` and
+    :func:`sharded_param_bytes_per_rank`: a stage's DP gradient sync and optimizer step cover
+    only the parameters that stage holds. With PP=1 this is those two functions' values.
+    """
+    pp = p.pipeline_model_parallel_size
+    if pp == 1:
+        return [(param_bytes_per_rank(m, p, tr), sharded_param_bytes_per_rank(m, p, tr))]
+    tp = p.tensor_model_parallel_size
+    elem = _weight_dtype_bytes(tr)
+    sharded_per_layer = _attn_param_count(m) + _ffn_param_count(m)
+    out = []
+    # Same stage split as per_pp_stage_peak_memory_gb: embedding on the first stage, final
+    # norm + lm_head (when untied) on the last.
+    for stage_idx, layers in enumerate(_layers_per_stage(m.num_layers, pp)):
+        sharded = sharded_per_layer * layers // tp
+        replicated = _norm_param_count(m) * layers
+        if stage_idx == 0:
+            replicated += m.vocab_size * m.hidden_size
+        if stage_idx == pp - 1:
+            replicated += m.hidden_size
+            if not m.tie_word_embeddings:
+                replicated += m.vocab_size * m.hidden_size
+        out.append(((sharded + replicated) * elem, sharded * elem))
+    return out
+
+
 def per_pp_stage_peak_memory_gb(
     m: ModelConfig, p: ParallelismConfig, tr: TrainingConfig,
 ) -> list[float]:
